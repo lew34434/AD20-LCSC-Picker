@@ -1,0 +1,7 @@
+*.bat text eol=crlf
+*.ps1 text
+*.cs text
+*.pas text
+*.PcbLib binary
+*.SchLib binary
+*.exe binary
