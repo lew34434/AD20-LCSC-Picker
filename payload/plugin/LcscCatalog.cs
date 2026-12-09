@@ -77,11 +77,35 @@ internal static class LcscCatalog
             !EncodedQuery.IsMatch(query[0]) || !EncodedQuery.IsMatch(query[1]))
             throw new ArgumentException("Invalid catalog query.");
 
-        string decoded = Uri.UnescapeDataString(query[0]).Trim().ToUpperInvariant();
+        string keyword = Uri.UnescapeDataString(query[0]).Trim();
+        string packageFilter = Uri.UnescapeDataString(query[1]).Trim();
+        string decoded = keyword.ToUpperInvariant();
         bool exact = decoded.StartsWith("C", StringComparison.Ordinal) && Digits.IsMatch(decoded.Substring(1));
+        Match domesticLink = DomesticProductUrl.Match(keyword);
+        if (domesticLink.Success)
+        {
+            List<string> details = TryDomesticProduct(domesticLink.Groups[1].Value, packageFilter);
+            return details ?? new List<string> { "OK|Domestic product page unavailable or package does not match." };
+        }
+
+        List<string> domestic = TryDomesticSearch(query[0], exact ? decoded : "", packageFilter);
+        if (domestic != null) return domestic;
+        if (exact)
+        {
+            domestic = TryDomesticCode(decoded, packageFilter);
+            if (domestic != null) return domestic;
+        }
+
         string url = "https://jlcsearch.tscircuit.com/api/search?limit=40&q=" + query[0];
         if (query[1].Length != 0) url += "&package=" + query[1];
-        var result = ReadJson(url, 7500);
+        Dictionary<string, object> result;
+        try { result = ReadJson(url, 7500); }
+        catch (WebException error)
+        {
+            if (!exact) throw;
+            if (error.Response != null) error.Response.Close();
+            return SearchEasyEda(decoded, packageFilter);
+        }
         object rows;
         if (result == null || !result.TryGetValue("components", out rows) || !(rows is IList))
             throw new InvalidOperationException("Missing catalog results.");
@@ -107,6 +131,133 @@ internal static class LcscCatalog
         if (exact && lines.Count == 1)
             return SearchEasyEda(decoded, Uri.UnescapeDataString(query[1]).Trim());
         return lines;
+    }
+
+    private static readonly Regex DomesticProductUrl = new Regex(
+        @"\Ahttps://item\.szlcsc\.com/([0-9]{1,12})\.html(?:[?#].*)?\z", RegexOptions.IgnoreCase);
+
+    private static List<string> TryDomesticSearch(string encodedKeyword, string exactCode, string packageFilter)
+    {
+        try
+        {
+            var request = CatalogRequest("https://so.szlcsc.com/search", 3500, "application/json");
+            request.Method = "POST";
+            request.ContentType = "application/x-www-form-urlencoded";
+            byte[] form = Encoding.ASCII.GetBytes("pn=1&k=" + encodedKeyword + "&sk=" + encodedKeyword);
+            request.ContentLength = form.Length;
+            using (var stream = request.GetRequestStream()) stream.Write(form, 0, form.Length);
+            var response = ParseJson(ReadResponse(request));
+            return ParseDomesticSearch(response, exactCode, packageFilter);
+        }
+        catch (WebException error)
+        {
+            if (error.Response != null) error.Response.Close();
+            return null;
+        }
+        catch (IOException) { return null; }
+        catch (InvalidOperationException) { return null; }
+        catch (ArgumentException) { return null; }
+    }
+
+    private static List<string> ParseDomesticSearch(Dictionary<string, object> response, string exactCode, string packageFilter)
+    {
+        if (Field(response, "code", 3) != "200") return null;
+        var result = ObjectField(response, "result");
+        object records;
+        if (result == null || !result.TryGetValue("productRecordList", out records)) return null;
+        var products = records as IList;
+        if (products == null) return null;
+
+        var lines = new List<string> { "OK" };
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (object row in products)
+        {
+            var product = row as Dictionary<string, object>;
+            string code = Field(product, "productCode", 14).ToUpperInvariant();
+            string id = Field(product, "productId", 13);
+            string package = Field(product, "encapsulationModel", 80);
+            if (!code.StartsWith("C", StringComparison.Ordinal) || !Digits.IsMatch(code.Substring(1)) ||
+                !Digits.IsMatch(id) || (exactCode.Length != 0 && code != exactCode) ||
+                package.IndexOf(packageFilter, StringComparison.OrdinalIgnoreCase) < 0 || !seen.Add(code))
+                continue;
+            string model = Field(product, "productModel", 120);
+            string stock = Field(product, "smtStockNumber", 13);
+            lines.Add(DomesticRow(code, id, model, Field(product, "productGradePlateName", 80),
+                package, Field(product, "productName", 450), stock));
+            if (lines.Count == 41) break;
+        }
+        return lines.Count > 1 ? lines : null;
+    }
+
+    private static List<string> TryDomesticCode(string code, string packageFilter)
+    {
+        try
+        {
+            var response = ReadJson("https://lceda.cn/api/products/" + code + "/components?version=6.5.22", 3500);
+            var supplier = ObjectField(ObjectField(response, "result"), "szlcsc");
+            string id = Field(supplier, "id", 13);
+            if (!Digits.IsMatch(id) || Field(supplier, "number", 13) != code) return null;
+            var pageResult = TryDomesticProduct(id, packageFilter, code);
+            if (pageResult != null) return pageResult;
+            var component = ObjectField(response, "result");
+            var symbol = ObjectField(component, "dataStr");
+            var footprint = ObjectField(component, "packageDetail");
+            if (!HasShapes(symbol) || !HasShapes(ObjectField(footprint, "dataStr"))) return null;
+            var parameters = ObjectField(ObjectField(symbol, "head"), "c_para");
+            string model = Field(parameters, "Manufacturer Part", 120);
+            string package = Field(parameters, "package", 80);
+            if (package.Length == 0) package = Field(footprint, "title", 80);
+            if (package.IndexOf(packageFilter, StringComparison.OrdinalIgnoreCase) < 0) return null;
+            return new List<string> { "OK", DomesticRow(code, id, model,
+                Field(parameters, "Manufacturer", 80), package, Field(component, "description", 450), "") };
+        }
+        catch (WebException error)
+        {
+            if (error.Response != null) error.Response.Close();
+            return null;
+        }
+        catch (IOException) { return null; }
+        catch (InvalidOperationException) { return null; }
+        catch (ArgumentException) { return null; }
+    }
+
+    private static List<string> TryDomesticProduct(string id, string packageFilter, string expectedCode = "")
+    {
+        try
+        {
+            string page = ReadResponse(CatalogRequest(
+                "https://item.szlcsc.com/" + id + ".html", 3500, "text/html"));
+            string code = DomesticDetailField(page, "商品编号", 13).ToUpperInvariant();
+            string package = DomesticDetailField(page, "商品封装", 80);
+            if (!code.StartsWith("C", StringComparison.Ordinal) || !Digits.IsMatch(code.Substring(1)) ||
+                package.IndexOf(packageFilter, StringComparison.OrdinalIgnoreCase) < 0 ||
+                (expectedCode.Length != 0 && code != expectedCode))
+                return null;
+            return new List<string> { "OK", DomesticRow(code, id,
+                DomesticDetailField(page, "商品型号", 120), "", package, "", "") };
+        }
+        catch (WebException error)
+        {
+            if (error.Response != null) error.Response.Close();
+            return null;
+        }
+        catch (IOException) { return null; }
+        catch (InvalidOperationException) { return null; }
+    }
+
+    private static string DomesticDetailField(string page, string label, int limit)
+    {
+        Match field = Regex.Match(page,
+            @"<dt\b[^>]*>\s*" + label + @"\s*</dt>\s*<dd\b[^>]*\btitle=""([^""]*)""",
+            RegexOptions.IgnoreCase);
+        return CleanField(WebUtility.HtmlDecode(field.Groups[1].Value), limit);
+    }
+
+    private static string DomesticRow(string code, string id, string model, string brand,
+        string package, string description, string stock)
+    {
+        return String.Join("|", new[] { code, model.Length == 0 ? code : model, brand, package, "", "",
+            "", "", id, description, Digits.IsMatch(stock) ? stock : "", "SZLCSC" });
     }
 
     private static List<string> SearchEasyEda(string code, string packageFilter)
@@ -154,23 +305,41 @@ internal static class LcscCatalog
 
     private static Dictionary<string, object> ReadJson(string url, int timeout)
     {
+        return ParseJson(ReadResponse(CatalogRequest(url, timeout, "application/json")));
+    }
+
+    private static HttpWebRequest CatalogRequest(string url, int timeout, string accept)
+    {
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
         var request = (HttpWebRequest)WebRequest.Create(url);
         request.Timeout = timeout;
         request.ReadWriteTimeout = 3500;
-        request.Accept = "application/json";
-        request.UserAgent = "LCSC-Part-Picker-AD20/1.0";
+        request.Accept = accept;
+        if (!request.RequestUri.Host.EndsWith(".szlcsc.com", StringComparison.OrdinalIgnoreCase))
+            request.UserAgent = "LCSC-Part-Picker-AD20/1.0";
         request.AllowAutoRedirect = false;
         request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-        using (var response = request.GetResponse())
+        return request;
+    }
+
+    private static string ReadResponse(HttpWebRequest request)
+    {
+        using (var response = (HttpWebResponse)request.GetResponse())
         using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
         {
+            if (response.StatusCode != HttpStatusCode.OK)
+                throw new InvalidOperationException("Unexpected catalog response status.");
             var buffer = new char[1000001];
             int length = reader.ReadBlock(buffer, 0, buffer.Length);
             if (length == buffer.Length) throw new InvalidOperationException("Catalog response too large.");
-            var parser = new JavaScriptSerializer { MaxJsonLength = 1000000, RecursionLimit = 32 };
-            return parser.DeserializeObject(new string(buffer, 0, length)) as Dictionary<string, object>;
+            return new string(buffer, 0, length);
         }
+    }
+
+    private static Dictionary<string, object> ParseJson(string json)
+    {
+        var parser = new JavaScriptSerializer { MaxJsonLength = 1000000, RecursionLimit = 32 };
+        return parser.DeserializeObject(json) as Dictionary<string, object>;
     }
 
     private static Dictionary<string, object> ObjectField(Dictionary<string, object> source, string key)
@@ -191,7 +360,12 @@ internal static class LcscCatalog
     {
         object field;
         if (part == null || !part.TryGetValue(key, out field) || field == null) return "";
-        string value = Convert.ToString(field, CultureInfo.InvariantCulture);
+        return CleanField(Convert.ToString(field, CultureInfo.InvariantCulture), limit);
+    }
+
+    private static string CleanField(string value, int limit)
+    {
+
         var cleaned = new StringBuilder(Math.Min(value.Length, limit));
         for (int i = 0; i < value.Length && i < limit; i++)
             cleaned.Append(value[i] == '|' || Char.IsControl(value[i]) ? ' ' : value[i]);

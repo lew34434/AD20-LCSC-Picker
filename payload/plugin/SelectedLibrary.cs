@@ -168,8 +168,20 @@ internal static class SelectedLibrary
         try
         {
             OpenStorage(path, IntPtr.Zero, ReadWriteExclusive, IntPtr.Zero, 0, out library);
-            library.OpenStorage(part[0].Substring(0, Math.Min(31, part[0].Length)),
-                IntPtr.Zero, ReadWriteExclusive, IntPtr.Zero, 0, out symbol);
+            string storageName = part[0].Substring(0, Math.Min(31, part[0].Length));
+            try
+            {
+                library.OpenStorage(storageName, IntPtr.Zero, ReadWriteExclusive, IntPtr.Zero, 0, out symbol);
+            }
+            catch (COMException error)
+            {
+                if (error.ErrorCode != unchecked((int)0x80030002) || storageName.IndexOf(' ') < 0)
+                    throw;
+
+                // npnp can replace spaces in the storage name while retaining them in LIBREFERENCE.
+                library.OpenStorage(storageName.Replace(' ', '_'), IntPtr.Zero, ReadWriteExclusive,
+                    IntPtr.Zero, 0, out symbol);
+            }
             symbol.OpenStream("Data", IntPtr.Zero, ReadWriteExclusive, 0, out data);
             System.Runtime.InteropServices.ComTypes.STATSTG status;
             data.Stat(out status, 1);
